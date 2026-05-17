@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Minimal bash CLI for the zigllm HTTP server.
+# Deps: curl (required), jq (preferred) or python3 (fallback).
+set -u
+
+DEFAULT_ENDPOINT="${ZIGLLM_ENDPOINT:-http://127.0.0.1:8123}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  zigllm chat [opts] "<prompt>"
+  zigllm models
+  zigllm metrics <name>        # paged_kv_state|batch_state|grammar_cache|serve_summary
+
+chat options:
+  --stream                      stream SSE deltas to stdout
+  --max-tokens N                default 256
+  --temperature T               default 0.0
+  --grammar "<bnf>"             explicit GBNF grammar
+  --system "<text>"             prepend a system message
+  --model-endpoint URL          override default (or $ZIGLLM_ENDPOINT)
+  -h, --help                    show this help
+EOF
+}
+
+have_jq=0; have_py=0
+command -v jq >/dev/null 2>&1 && have_jq=1
+command -v python3 >/dev/null 2>&1 && have_py=1
+[ "$have_jq" -eq 0 ] && [ "$have_py" -eq 0 ] && { echo "error: need jq or python3" >&2; exit 2; }
+command -v curl >/dev/null 2>&1 || { echo "error: curl required" >&2; exit 2; }
+
+json_escape() {
+  if [ "$have_jq" -eq 1 ]; then printf '%s' "$1" | jq -Rs .
+  else python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.read()))' <<<"$1"; fi
+}
+
+extract_message_content() {
+  if [ "$have_jq" -eq 1 ]; then
+    printf '%s' "$1" | jq -r '.choices[0].message.content // empty'
+  else
+    printf '%s' "$1" | python3 -c '
+import json,sys
+try:
+  d=json.loads(sys.stdin.read()); c=d.get("choices",[{}])[0].get("message",{}).get("content","")
+  sys.stdout.write(c)
+except Exception: pass'
+  fi
+}
+
+extract_delta_content() {
+  if [ "$have_jq" -eq 1 ]; then
+    printf '%s' "$1" | jq -r '.choices[0].delta.content // empty' 2>/dev/null
+  else
+    printf '%s' "$1" | python3 -c '
+import json,sys
+try:
+  d=json.loads(sys.stdin.read()); c=d.get("choices",[{}])[0].get("delta",{}).get("content","")
+  if c: sys.stdout.write(c)
+except Exception: pass' 2>/dev/null
+  fi
+}
+
+cmd_chat() {
+  local stream=0 max_tokens=256 temperature=0.0 grammar="" system="" prompt=""
+  local endpoint="$DEFAULT_ENDPOINT"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --stream) stream=1; shift ;;
+      --max-tokens) max_tokens="$2"; shift 2 ;;
+      --temperature) temperature="$2"; shift 2 ;;
+      --grammar) grammar="$2"; shift 2 ;;
+      --system) system="$2"; shift 2 ;;
+      --model-endpoint) endpoint="${2%/}"; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      --) shift; prompt="$*"; break ;;
+      -*) echo "unknown flag: $1" >&2; return 2 ;;
+      *) prompt="$1"; shift ;;
+    esac
+  done
+  [ -z "$prompt" ] && { echo "error: missing prompt" >&2; usage; return 2; }
+
+  local user_msg; user_msg=$(json_escape "$prompt")
+  local messages_json
+  if [ -n "$system" ]; then
+    local sys_msg; sys_msg=$(json_escape "$system")
+    messages_json="[{\"role\":\"system\",\"content\":$sys_msg},{\"role\":\"user\",\"content\":$user_msg}]"
+  else
+    messages_json="[{\"role\":\"user\",\"content\":$user_msg}]"
+  fi
+  local grammar_kv=""
+  [ -n "$grammar" ] && grammar_kv=",\"grammar\":$(json_escape "$grammar")"
+  local stream_kv; stream_kv=$( [ "$stream" -eq 1 ] && echo true || echo false )
+  local payload="{\"messages\":$messages_json,\"max_tokens\":$max_tokens,\"temperature\":$temperature,\"stream\":$stream_kv$grammar_kv}"
+
+  if [ "$stream" -eq 1 ]; then
+    curl -sS -N --max-time 300 -H "Content-Type: application/json" -X POST \
+      -d "$payload" "$endpoint/v1/chat/completions" \
+    | while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        case "$line" in
+          "data: [DONE]"|"data:[DONE]") break ;;
+          "data: "*) data="${line#data: }" ;;
+          "data:"*)  data="${line#data:}" ;;
+          *) continue ;;
+        esac
+        piece=$(extract_delta_content "$data")
+        [ -n "$piece" ] && printf '%s' "$piece"
+      done
+    printf '\n'
+    return 0
+  fi
+
+  local resp http_code
+  resp=$(curl -sS --max-time 300 -w '\n__HTTP_CODE__%{http_code}' \
+    -H "Content-Type: application/json" -X POST -d "$payload" \
+    "$endpoint/v1/chat/completions")
+  http_code="${resp##*__HTTP_CODE__}"
+  resp="${resp%__HTTP_CODE__*}"; resp="${resp%$'\n'}"
+  if [ "$http_code" != "200" ]; then
+    echo "HTTP $http_code:" >&2; echo "$resp" >&2; return 1
+  fi
+  extract_message_content "$resp"
+  printf '\n'
+}
+
+cmd_models() {
+  local endpoint="$DEFAULT_ENDPOINT"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --model-endpoint) endpoint="${2%/}"; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      *) shift ;;
+    esac
+  done
+  local resp; resp=$(curl -sS --max-time 30 "$endpoint/v1/models")
+  if [ "$have_jq" -eq 1 ]; then printf '%s' "$resp" | jq -r '.data[].id'
+  else printf '%s' "$resp" | python3 -c 'import json,sys
+for m in json.loads(sys.stdin.read()).get("data",[]): print(m.get("id",""))'
+  fi
+}
+
+cmd_metrics() {
+  local name="" endpoint="$DEFAULT_ENDPOINT"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --model-endpoint) endpoint="${2%/}"; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      -*) echo "unknown flag: $1" >&2; return 2 ;;
+      *) name="$1"; shift ;;
+    esac
+  done
+  [ -z "$name" ] && { echo "error: metrics requires a name" >&2; return 2; }
+  case "$name" in
+    paged_kv_state|batch_state|grammar_cache|serve_summary) ;;
+    *) echo "error: unknown metrics endpoint: $name" >&2; return 2 ;;
+  esac
+  local resp; resp=$(curl -sS --max-time 30 "$endpoint/metrics/$name")
+  if [ "$have_jq" -eq 1 ]; then printf '%s\n' "$resp" | jq .
+  else printf '%s\n' "$resp" | python3 -m json.tool
+  fi
+}
+
+[ $# -lt 1 ] && { usage; exit 2; }
+sub="$1"; shift
+case "$sub" in
+  chat) cmd_chat "$@" ;;
+  models) cmd_models "$@" ;;
+  metrics) cmd_metrics "$@" ;;
+  -h|--help|help) usage ;;
+  *) echo "unknown subcommand: $sub" >&2; usage; exit 2 ;;
+esac

@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "example:basic": "tsx examples/01_basic.ts",
+    "example:streaming": "tsx examples/02_streaming.ts",
+    "example:json": "tsx examples/03_json_mode.ts",
+    "example:sql": "tsx examples/04_sql_mode.ts",
+    "example:cached": "tsx examples/05_cached_prompt.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.0"
+  }
+}
